@@ -1,10 +1,7 @@
+use crate::config::{pick_editor_dialog, set_reg_sz};
 use crate::icon::load_app_icon;
 use crate::util::{copy_wide_to_buf, to_wide};
 use windows_sys::Win32::Foundation::{HWND, POINT};
-use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
-    REG_OPTION_NON_VOLATILE, REG_SZ,
-};
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
     NOTIFYICONDATAW,
@@ -23,7 +20,8 @@ pub const MENU_OPEN: usize = 1001;
 pub const MENU_SHOW: usize = 1002;
 pub const MENU_MAGNIFIER: usize = 1003;
 pub const MENU_SET_DEFAULT: usize = 1004;
-pub const MENU_EXIT: usize = 1005;
+pub const MENU_SET_EDITOR: usize = 1005;
+pub const MENU_EXIT: usize = 1006;
 
 const IMAGE_EXTS: &[&str] = &[
     ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".ico", ".tif", ".tiff",
@@ -66,11 +64,12 @@ pub fn show_tray_menu(hwnd: HWND) {
         }
         let settings_menu = CreatePopupMenu();
 
-        let open_txt = to_wide("打开图片...\tCtrl+O");
+        let open_txt = to_wide("打开图片\tCtrl+O");
         let show_txt = to_wide("显示查看器");
         let mag_txt = to_wide("屏幕放大镜\tCtrl+Alt+Shift+B");
         let settings_txt = to_wide("设置");
         let set_default_txt = to_wide("默认图像查看器");
+        let set_editor_txt = to_wide("编辑器设置");
         let exit_txt = to_wide("退出");
 
         AppendMenuW(menu, MF_STRING, MENU_OPEN, open_txt.as_ptr());
@@ -82,6 +81,12 @@ pub fn show_tray_menu(hwnd: HWND) {
                 MF_STRING,
                 MENU_SET_DEFAULT,
                 set_default_txt.as_ptr(),
+            );
+            AppendMenuW(
+                settings_menu,
+                MF_STRING,
+                MENU_SET_EDITOR,
+                set_editor_txt.as_ptr(),
             );
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             AppendMenuW(menu, MF_POPUP, settings_menu as usize, settings_txt.as_ptr());
@@ -106,40 +111,14 @@ pub fn show_tray_menu(hwnd: HWND) {
     }
 }
 
-unsafe fn set_reg_sz(subkey: &str, name: Option<&str>, value: &str) -> bool {
-    let subkey_w = to_wide(subkey);
-    let mut hkey: HKEY = std::ptr::null_mut();
-    let status = RegCreateKeyExW(
-        HKEY_CURRENT_USER,
-        subkey_w.as_ptr(),
-        0,
-        std::ptr::null(),
-        REG_OPTION_NON_VOLATILE,
-        KEY_WRITE,
-        std::ptr::null(),
-        &mut hkey,
-        std::ptr::null_mut(),
-    );
-    if status != 0 || hkey.is_null() {
-        return false;
+pub fn configure_editor(hwnd: HWND) {
+    if let Some(path) = pick_editor_dialog(hwnd) {
+        let msg = to_wide(&format!("已设置默认编辑器:\n{}", path.to_string_lossy()));
+        let title = to_wide("编辑器设置");
+        unsafe {
+            MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+        }
     }
-
-    let name_w = name.map(to_wide);
-    let val_w = to_wide(value);
-    let bytes = val_w.len() * std::mem::size_of::<u16>();
-    let set_status = RegSetValueExW(
-        hkey,
-        name_w
-            .as_ref()
-            .map(|n| n.as_ptr())
-            .unwrap_or(std::ptr::null()),
-        0,
-        REG_SZ,
-        val_w.as_ptr() as *const u8,
-        bytes as u32,
-    );
-    RegCloseKey(hkey);
-    set_status == 0
 }
 
 /// Register jpicview ("极限看图") in HKCU as an image viewer candidate and open
@@ -166,7 +145,7 @@ pub fn set_default_image_viewer(hwnd: HWND) {
         ok &= set_reg_sz(
             cap_key,
             Some("ApplicationDescription"),
-            "极简轻量化图像查看器与屏幕放大镜",
+            "JPicView",
         );
 
         for ext in IMAGE_EXTS {

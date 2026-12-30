@@ -1,9 +1,18 @@
+use std::path::PathBuf;
 use windows_sys::Win32::Foundation::{COLORREF, HWND};
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, SelectObject, HBITMAP, HDC,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Shell::{
+    SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+    BROWSEINFOW,
+};
+
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 
 /// Pack 8-bit RGB channels into a Win32 `COLORREF` (`0x00BBGGRR`).
 #[inline]
@@ -47,6 +56,72 @@ pub fn dpi_scale(hwnd: HWND) -> f32 {
     }
 }
 
+/// Enable Windows 10/11 native dark title bar for a window.
+pub fn enable_dark_title_bar(hwnd: HWND) {
+    unsafe {
+        let dark: i32 = 1;
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+/// Enable Windows 10/11 native dark mode for Win32 popup menus (via `uxtheme.dll` ordinals 135/136).
+pub fn enable_dark_menus() {
+    unsafe {
+        let dll = to_wide("uxtheme.dll");
+        let hmod = LoadLibraryW(dll.as_ptr());
+        if hmod.is_null() {
+            return;
+        }
+        // Ordinal 135: SetPreferredAppMode(ForceDark = 2)
+        if let Some(p) = GetProcAddress(hmod, 135usize as *const u8) {
+            let set_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(p);
+            set_mode(2);
+        }
+        // Ordinal 136: FlushMenuThemes()
+        if let Some(p) = GetProcAddress(hmod, 136usize as *const u8) {
+            let flush: extern "system" fn() = std::mem::transmute(p);
+            flush();
+        }
+    }
+}
+
+/// Open the native folder picker dialog.
+pub fn browse_folder(owner: HWND, title: &str) -> Option<PathBuf> {
+    unsafe {
+        let title_w = to_wide(title);
+        let bi = BROWSEINFOW {
+            hwndOwner: owner,
+            pidlRoot: std::ptr::null_mut(),
+            pszDisplayName: std::ptr::null_mut(),
+            lpszTitle: title_w.as_ptr(),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            lpfn: None,
+            lParam: 0,
+            iImage: 0,
+        };
+        let pidl = SHBrowseForFolderW(&bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut path_buf = vec![0u16; 260];
+        let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
+        CoTaskMemFree(pidl as *const core::ffi::c_void);
+        if ok == 0 {
+            return None;
+        }
+        let end = path_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(path_buf.len());
+        Some(PathBuf::from(String::from_utf16_lossy(&path_buf[..end])))
+    }
+}
+
 /// Reusable off-screen GDI backbuffer to avoid allocating/destroying a bitmap on every `WM_PAINT`.
 pub struct BackBuffer {
     pub dc: HDC,
@@ -65,7 +140,7 @@ impl BackBuffer {
         }
     }
 
-    /// Ensure the backbuffer matches at least `(w, h)`. Recreates only when dimensions change.
+    /// Ensure the backbuffer matches `(w, h)`. Recreates only when dimensions change.
     pub unsafe fn ensure(&mut self, target_dc: HDC, w: i32, h: i32) -> bool {
         let w = w.max(1);
         let h = h.max(1);

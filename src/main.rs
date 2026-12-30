@@ -1,17 +1,20 @@
 #![windows_subsystem = "windows"]
 
+mod config;
 mod icon;
 mod magnifier;
+mod rename;
+mod save_as;
 mod tray;
 mod util;
 mod viewer;
 
 use std::path::PathBuf;
 use tray::{
-    add_tray_icon, remove_tray_icon, show_tray_menu, MENU_EXIT, MENU_MAGNIFIER, MENU_OPEN,
-    MENU_SET_DEFAULT, MENU_SHOW, WM_TRAY_ICON,
+    add_tray_icon, configure_editor, remove_tray_icon, show_tray_menu, MENU_EXIT, MENU_MAGNIFIER,
+    MENU_OPEN, MENU_SET_DEFAULT, MENU_SET_EDITOR, MENU_SHOW, WM_TRAY_ICON,
 };
-use util::{module_handle, to_wide};
+use util::{enable_dark_menus, module_handle, to_wide};
 use viewer::{open_image_dialog, set_host_hwnd, show_viewer, WM_VIEWER_QUIT_APP};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -98,6 +101,7 @@ unsafe extern "system" fn host_wnd_proc(
                 MENU_SHOW => show_viewer(None),
                 MENU_MAGNIFIER => magnifier::toggle_magnifier(),
                 MENU_SET_DEFAULT => tray::set_default_image_viewer(hwnd),
+                MENU_SET_EDITOR => configure_editor(hwnd),
                 MENU_EXIT => {
                     magnifier::close_magnifier();
                     viewer::hide_to_tray();
@@ -143,8 +147,9 @@ fn main() {
         .filter(|p| p.exists());
 
     unsafe {
-        // Enable crisp Per-Monitor V2 DPI scaling
+        // Enable crisp Per-Monitor V2 DPI scaling and native dark popup menus
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        enable_dark_menus();
 
         // Ensure single resident instance
         let mutex_name = to_wide(MUTEX_NAME);

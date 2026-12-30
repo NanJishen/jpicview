@@ -1,9 +1,11 @@
+use crate::config::{get_editor_path, pick_editor_dialog};
 use crate::icon::load_app_icon;
-use crate::util::{dpi_scale, module_handle, rgb, to_wide, BackBuffer};
+use crate::rename::show_rename_dialog;
+use crate::save_as::show_save_as_dialog;
+use crate::util::{browse_folder, dpi_scale, enable_dark_title_bar, module_handle, rgb, to_wide, BackBuffer};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
@@ -13,7 +15,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     FW_NORMAL, FW_SEMIBOLD, HALFTONE, HBITMAP, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
-use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
@@ -22,22 +27,37 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL,
 };
 use windows_sys::Win32::UI::Shell::{
-    DragAcceptFiles, DragFinish, DragQueryFileW, SHBrowseForFolderW, SHGetPathFromIDListW,
-    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, HDROP,
+    DragAcceptFiles, DragFinish, DragQueryFileW, SHFileOperationW, ShellExecuteW, FOF_ALLOWUNDO,
+    FO_DELETE, HDROP, SHFILEOPSTRUCTW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
-    GetWindowLongPtrW, LoadCursorW, PostMessageW, RegisterClassW, SetCursor, SetForegroundWindow,
-    SetWindowPos, SetWindowTextW, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
-    GWL_EXSTYLE, GWL_STYLE, IDC_ARROW, IDC_HAND, SC_MINIMIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
-    WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_SIZE, WM_SYSCOMMAND, WNDCLASSW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, LoadCursorW, MessageBoxW,
+    PostMessageW, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowPos, SetWindowTextW,
+    ShowWindow, SystemParametersInfoW, TrackPopupMenu, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
+    GWL_EXSTYLE, GWL_STYLE, IDC_ARROW, IDC_HAND, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, SC_MINIMIZE, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+    SPI_SETDESKWALLPAPER, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE,
+    WM_SYSCOMMAND, WNDCLASSW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
 };
+
+const CF_DIB: u32 = 8;
+
+const CTX_COPY: u32 = 2000;
+const CTX_OPEN_EDITOR: u32 = 2001;
+const CTX_SAVE_AS: u32 = 2002;
+const CTX_ROTATE_CW: u32 = 2003;
+const CTX_ROTATE_CCW: u32 = 2004;
+const CTX_ROTATE_180: u32 = 2005;
+const CTX_RENAME: u32 = 2006;
+const CTX_WALLPAPER: u32 = 2007;
+const CTX_DELETE: u32 = 2008;
 
 const VIEWER_CLASS: &str = "jpicview_Viewer";
 pub const WM_VIEWER_QUIT_APP: u32 = WM_APP + 10;
-const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 
 const SUPPORTED_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "bmp", "gif", "webp", "ico", "tif", "tiff",
@@ -81,18 +101,6 @@ fn list_images_in_dir(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn enable_dark_title_bar(hwnd: HWND) {
-    unsafe {
-        let dark: i32 = 1;
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const i32 as *const core::ffi::c_void,
-            std::mem::size_of::<i32>() as u32,
-        );
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EmptyBtn {
     OpenImage,
@@ -134,6 +142,30 @@ fn hit_test_empty_btn(x: i32, y: i32, vw: i32, vh: i32, scale: f32) -> Option<Em
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgeNav {
+    None,
+    Prev,
+    Next,
+}
+
+fn edge_nav_width(vw: i32, scale: f32) -> i32 {
+    (vw as f32 * 0.10)
+        .clamp(36.0 * scale, 72.0 * scale)
+        .round() as i32
+}
+
+fn hit_test_edge_nav(x: i32, vw: i32, scale: f32) -> EdgeNav {
+    let ew = edge_nav_width(vw, scale);
+    if x >= 0 && x < ew {
+        EdgeNav::Prev
+    } else if x >= vw - ew && x < vw {
+        EdgeNav::Next
+    } else {
+        EdgeNav::None
+    }
+}
+
 /// Decoded image stored directly in a GDI DIB section (single memory copy, fast BitBlt/StretchBlt).
 struct LoadedImage {
     width: i32,
@@ -141,20 +173,14 @@ struct LoadedImage {
     file_size: u64,
     dc: HDC,
     bmp: HBITMAP,
+    bits: *mut u8,
 }
 
 impl LoadedImage {
-    fn load(path: &Path) -> Result<Self, String> {
-        let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let dyn_img = image::open(path).map_err(|e| format!("无法打开图片: {e}"))?;
-        let rgba = dyn_img.to_rgba8();
-        let w = rgba.width() as i32;
-        let h = rgba.height() as i32;
+    fn from_bgra(w: i32, h: i32, file_size: u64, src_fn: impl FnOnce(&mut [u8])) -> Result<Self, String> {
         if w <= 0 || h <= 0 {
             return Err("图片尺寸无效".to_string());
         }
-        let raw = rgba.into_raw();
-
         unsafe {
             let dc = CreateCompatibleDC(std::ptr::null_mut());
             if dc.is_null() {
@@ -185,6 +211,28 @@ impl LoadedImage {
             SelectObject(dc, bmp);
 
             let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w as usize) * (h as usize) * 4);
+            src_fn(dst);
+
+            Ok(Self {
+                width: w,
+                height: h,
+                file_size,
+                dc,
+                bmp,
+                bits: bits as *mut u8,
+            })
+        }
+    }
+
+    fn load(path: &Path) -> Result<Self, String> {
+        let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let dyn_img = image::open(path).map_err(|e| format!("无法打开图片: {e}"))?;
+        let rgba = dyn_img.to_rgba8();
+        let w = rgba.width() as i32;
+        let h = rgba.height() as i32;
+        let raw = rgba.into_raw();
+
+        Self::from_bgra(w, h, file_size, |dst| {
             let tile = 12i32;
             for y in 0..h {
                 let ty = y / tile;
@@ -218,15 +266,47 @@ impl LoadedImage {
                     dst[idx + 3] = 255;
                 }
             }
+        })
+    }
 
-            Ok(Self {
-                width: w,
-                height: h,
-                file_size,
-                dc,
-                bmp,
-            })
-        }
+    /// Rotate the in-memory BGRA DIB by `quarters` × 90° clockwise (1 = 90° CW, 2 = 180°, 3 = 90° CCW).
+    fn rotated(&self, quarters: u8) -> Result<Self, String> {
+        let q = quarters % 4;
+        let sw = self.width as usize;
+        let sh = self.height as usize;
+        let (dw, dh) = if q == 1 || q == 3 { (sh, sw) } else { (sw, sh) };
+        let src = unsafe { std::slice::from_raw_parts(self.bits as *const u32, sw * sh) };
+
+        Self::from_bgra(dw as i32, dh as i32, self.file_size, |dst_bytes| {
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(dst_bytes.as_mut_ptr() as *mut u32, dw * dh)
+            };
+            match q {
+                1 => {
+                    for y in 0..sh {
+                        let row = y * sw;
+                        for x in 0..sw {
+                            dst[x * dw + (sh - 1 - y)] = src[row + x];
+                        }
+                    }
+                }
+                2 => {
+                    let total = sw * sh;
+                    for i in 0..total {
+                        dst[total - 1 - i] = src[i];
+                    }
+                }
+                3 => {
+                    for y in 0..sh {
+                        let row = y * sw;
+                        for x in 0..sw {
+                            dst[(sw - 1 - x) * dw + y] = src[row + x];
+                        }
+                    }
+                }
+                _ => dst.copy_from_slice(src),
+            }
+        })
     }
 }
 
@@ -250,6 +330,8 @@ struct ViewerState {
     current_path: Option<PathBuf>,
     error_msg: Option<String>,
     hovered_btn: Option<EmptyBtn>,
+    hover_edge: EdgeNav,
+    rotation_quarters: u8,
     last_title: String,
     zoom: f32,
     fit_mode: bool,
@@ -259,6 +341,11 @@ struct ViewerState {
     drag_start_screen: POINT,
     drag_orig_pan_x: f32,
     drag_orig_pan_y: f32,
+    // Right-click drag to move viewer window (vs short right-click for context menu)
+    r_down: bool,
+    r_dragging: bool,
+    r_start_screen: POINT,
+    r_orig_win: POINT,
     /// Reusable window backbuffer.
     back: BackBuffer,
     /// Cached scaled image surface so panning/dragging only runs a single fast BitBlt.
@@ -275,6 +362,8 @@ impl ViewerState {
             current_path: None,
             error_msg: None,
             hovered_btn: None,
+            hover_edge: EdgeNav::None,
+            rotation_quarters: 0,
             last_title: String::new(),
             zoom: 1.0,
             fit_mode: true,
@@ -284,6 +373,10 @@ impl ViewerState {
             drag_start_screen: POINT { x: 0, y: 0 },
             drag_orig_pan_x: 0.0,
             drag_orig_pan_y: 0.0,
+            r_down: false,
+            r_dragging: false,
+            r_start_screen: POINT { x: 0, y: 0 },
+            r_orig_win: POINT { x: 0, y: 0 },
             back: BackBuffer::new(),
             scaled: BackBuffer::new(),
             scaled_nearest: false,
@@ -375,9 +468,9 @@ impl ViewerState {
                 .unwrap_or_else(|| path.to_string_lossy().into_owned());
             let pct = (self.effective_zoom(vw, vh) * 100.0).round() as i32;
             let size_str = format_file_size(img.file_size);
-            format!("{name}·{}×{}·{pct}%·{size_str}", img.width, img.height)
+            format!("{name} · {}×{} · {pct}% · {size_str}", img.width, img.height)
         } else {
-            "jpicview".to_string()
+            "极限看图".to_string()
         }
     }
 
@@ -387,8 +480,12 @@ impl ViewerState {
         self.current_path = None;
         self.error_msg = None;
         self.hovered_btn = None;
+        self.hover_edge = EdgeNav::None;
+        self.rotation_quarters = 0;
         self.last_title.clear();
         self.dragging = false;
+        self.r_down = false;
+        self.r_dragging = false;
         self.scaled.release();
         self.back.release();
     }
@@ -445,6 +542,8 @@ fn load_image_and_refresh(path: PathBuf, resize_to_image: bool) {
                 st.current_path = Some(path);
                 st.error_msg = None;
                 st.hovered_btn = None;
+                st.hover_edge = EdgeNav::None;
+                st.rotation_quarters = 0;
                 st.fit_mode = true;
                 st.zoom = 1.0;
                 st.pan_x = 0.0;
@@ -494,6 +593,456 @@ fn step_sibling_image(delta: isize) {
     if let Some(p) = next_path {
         load_image_and_refresh(p, true);
     }
+}
+
+fn rotate_current_image(quarters: u8) {
+    let (hwnd, dims) = VIEWER.with(|v| {
+        let mut st = v.borrow_mut();
+        let rotated = st.image.as_ref().and_then(|img| img.rotated(quarters).ok());
+        if let Some(new_img) = rotated {
+            let d = (new_img.width, new_img.height);
+            st.image = Some(new_img);
+            st.rotation_quarters = (st.rotation_quarters + quarters) % 4;
+            st.invalidate_scaled_cache();
+            st.fit_mode = true;
+            st.zoom = 1.0;
+            st.pan_x = 0.0;
+            st.pan_y = 0.0;
+            (st.hwnd, Some(d))
+        } else {
+            (st.hwnd, None)
+        }
+    });
+
+    if let Some((iw, ih)) = dims {
+        if let Some((x, y, w, h)) = ViewerState::compute_window_rect(hwnd, iw, ih) {
+            unsafe {
+                SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, SWP_NOZORDER);
+            }
+        }
+        sync_viewer_title();
+        if !hwnd.is_null() {
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+        }
+    }
+}
+
+fn open_in_editor(hwnd: HWND) {
+    let Some(img_path) = VIEWER.with(|v| v.borrow().current_path.clone()) else {
+        return;
+    };
+    // Use symlink_metadata instead of Path::exists so WindowsApps execution aliases pass
+    let editor = match get_editor_path().filter(|p| std::fs::symlink_metadata(p).is_ok()) {
+        Some(p) => p,
+        None => {
+            let Some(picked) = pick_editor_dialog(hwnd) else {
+                return;
+            };
+            picked
+        }
+    };
+    unsafe {
+        let op = to_wide("open");
+        let file = to_wide(&editor.to_string_lossy());
+        let params = to_wide(&format!("\"{}\"", img_path.to_string_lossy()));
+        let res = ShellExecuteW(
+            hwnd,
+            op.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+        if (res as isize) <= 32 {
+            let msg = to_wide("无法启动外部编辑器，请在托盘「设置 → 编辑器设置」中重新选择。");
+            let title = to_wide("极限看图");
+            MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+        }
+    }
+}
+
+fn delete_current_image(hwnd: HWND) {
+    let Some(current) = VIEWER.with(|v| v.borrow().current_path.clone()) else {
+        return;
+    };
+    let next_candidate = current.parent().and_then(|dir| {
+        let files = list_images_in_dir(dir);
+        if files.len() <= 1 {
+            return None;
+        }
+        let idx = files.iter().position(|p| p == &current)?;
+        if idx + 1 < files.len() {
+            Some(files[idx + 1].clone())
+        } else {
+            Some(files[idx - 1].clone())
+        }
+    });
+
+    // Double null-terminated UTF-16 path required by SHFileOperationW
+    let mut from: Vec<u16> = current
+        .to_string_lossy()
+        .encode_utf16()
+        .chain([0u16, 0u16])
+        .collect();
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd,
+        wFunc: FO_DELETE,
+        pFrom: from.as_mut_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: FOF_ALLOWUNDO as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+    let res = unsafe { SHFileOperationW(&mut op) };
+    if res == 0 && op.fAnyOperationsAborted == 0 && !current.exists() {
+        if let Some(next) = next_candidate {
+            load_image_and_refresh(next, true);
+        } else {
+            VIEWER.with(|v| v.borrow_mut().release_current_image());
+            sync_viewer_title();
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+        }
+    }
+}
+
+fn copy_image_to_clipboard(hwnd: HWND) {
+    let copied = VIEWER.with(|v| {
+        let st = v.borrow();
+        let Some(img) = st.image.as_ref() else {
+            return false;
+        };
+        if img.width <= 0 || img.height <= 0 || img.bits.is_null() {
+            return false;
+        }
+        unsafe {
+            let w = img.width as usize;
+            let h = img.height as usize;
+            let row_bytes = w * 4;
+            let pixel_bytes = row_bytes * h;
+            let header_bytes = std::mem::size_of::<BITMAPINFOHEADER>();
+            let total = header_bytes + pixel_bytes;
+
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, total);
+            if hmem.is_null() {
+                return false;
+            }
+            let ptr = GlobalLock(hmem) as *mut u8;
+            if ptr.is_null() {
+                return false;
+            }
+
+            // Write bottom-up 32-bit BI_RGB DIB header for widest clipboard compatibility
+            let bih = BITMAPINFOHEADER {
+                biSize: header_bytes as u32,
+                biWidth: img.width,
+                biHeight: img.height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: pixel_bytes as u32,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            };
+            std::ptr::copy_nonoverlapping(
+                &bih as *const BITMAPINFOHEADER as *const u8,
+                ptr,
+                header_bytes,
+            );
+
+            let dst_pixels = ptr.add(header_bytes);
+            for y in 0..h {
+                let src_row = img.bits.add((h - 1 - y) * row_bytes);
+                let dst_row = dst_pixels.add(y * row_bytes);
+                std::ptr::copy_nonoverlapping(src_row, dst_row, row_bytes);
+            }
+            GlobalUnlock(hmem);
+
+            if OpenClipboard(hwnd) == 0 {
+                return false;
+            }
+            EmptyClipboard();
+            let ok = !SetClipboardData(CF_DIB, hmem).is_null();
+            CloseClipboard();
+            ok
+        }
+    });
+    if !copied {
+        unsafe {
+            let msg = to_wide("复制图片到剪贴板失败。");
+            let title = to_wide("极限看图");
+            MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+        }
+    }
+}
+
+fn rename_current_image(hwnd: HWND) {
+    let Some(current) = VIEWER.with(|v| v.borrow().current_path.clone()) else {
+        return;
+    };
+    let stem = current
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = current
+        .extension()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Some(dir) = current.parent() else {
+        return;
+    };
+
+    let Some(new_stem) = show_rename_dialog(hwnd, &stem, &ext) else {
+        return;
+    };
+    let new_stem = new_stem.trim();
+    if new_stem.is_empty() || new_stem == stem {
+        return;
+    }
+    if new_stem
+        .chars()
+        .any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        let msg = to_wide("文件名包含非法字符，请重新输入。");
+        let title = to_wide("重命名");
+        unsafe { MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+        return;
+    }
+
+    let new_name = if ext.is_empty() {
+        new_stem.to_string()
+    } else {
+        format!("{new_stem}.{ext}")
+    };
+    let new_path = dir.join(new_name);
+    if new_path.exists() {
+        let msg = to_wide("目标文件名已存在，请换一个名称。");
+        let title = to_wide("重命名");
+        unsafe { MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+        return;
+    }
+
+    match std::fs::rename(&current, &new_path) {
+        Ok(()) => {
+            VIEWER.with(|v| {
+                v.borrow_mut().current_path = Some(new_path);
+            });
+            sync_viewer_title();
+        }
+        Err(e) => {
+            let msg = to_wide(&format!("重命名失败: {e}"));
+            let title = to_wide("重命名");
+            unsafe { MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+        }
+    }
+}
+
+fn set_as_wallpaper(hwnd: HWND) {
+    let info = VIEWER.with(|v| {
+        let st = v.borrow();
+        let path = st.current_path.clone()?;
+        Some((path, st.rotation_quarters))
+    });
+    let Some((src_path, rot)) = info else {
+        return;
+    };
+
+    let ext = src_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let direct_ok = rot == 0 && matches!(ext.as_str(), "bmp" | "jpg" | "jpeg" | "png");
+
+    let target_path = if direct_ok {
+        src_path
+    } else {
+        let Ok(mut img) = image::open(&src_path) else {
+            let msg = to_wide("读取图片失败，无法设为壁纸。");
+            let title = to_wide("极限看图");
+            unsafe { MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+            return;
+        };
+        img = match rot % 4 {
+            1 => img.rotate90(),
+            2 => img.rotate180(),
+            3 => img.rotate270(),
+            _ => img,
+        };
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("jpicview");
+        let _ = std::fs::create_dir_all(&base);
+        let out = base.join("wallpaper.bmp");
+        if let Err(e) = img.save_with_format(&out, image::ImageFormat::Bmp) {
+            let msg = to_wide(&format!("转换壁纸文件失败: {e}"));
+            let title = to_wide("极限看图");
+            unsafe { MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+            return;
+        }
+        out
+    };
+
+    unsafe {
+        let mut wide = to_wide(&target_path.to_string_lossy());
+        let ok = SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            wide.as_mut_ptr() as *mut core::ffi::c_void,
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        );
+        if ok != 0 {
+            let msg = to_wide("已设为桌面壁纸。");
+            let title = to_wide("极限看图");
+            MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+        } else {
+            let msg = to_wide("设置桌面壁纸失败。");
+            let title = to_wide("极限看图");
+            MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+        }
+    }
+}
+
+unsafe fn show_viewer_context_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let rot_menu = CreatePopupMenu();
+
+    let copy_txt = to_wide("复制");
+    let edit_txt = to_wide("编辑");
+    let save_txt = to_wide("另存为");
+    let rot_txt = to_wide("旋转");
+    let rot_cw_txt = to_wide("向右旋转 90°");
+    let rot_ccw_txt = to_wide("向左旋转 90°");
+    let rot_180_txt = to_wide("旋转 180°");
+    let rename_txt = to_wide("重命名");
+    let wallpaper_txt = to_wide("设为壁纸");
+    let del_txt = to_wide("删除");
+
+    AppendMenuW(menu, MF_STRING, CTX_COPY as usize, copy_txt.as_ptr());
+    AppendMenuW(menu, MF_STRING, CTX_OPEN_EDITOR as usize, edit_txt.as_ptr());
+    AppendMenuW(menu, MF_STRING, CTX_SAVE_AS as usize, save_txt.as_ptr());
+    if !rot_menu.is_null() {
+        AppendMenuW(rot_menu, MF_STRING, CTX_ROTATE_CW as usize, rot_cw_txt.as_ptr());
+        AppendMenuW(rot_menu, MF_STRING, CTX_ROTATE_CCW as usize, rot_ccw_txt.as_ptr());
+        AppendMenuW(rot_menu, MF_STRING, CTX_ROTATE_180 as usize, rot_180_txt.as_ptr());
+        AppendMenuW(menu, MF_POPUP, rot_menu as usize, rot_txt.as_ptr());
+    }
+    AppendMenuW(menu, MF_STRING, CTX_RENAME as usize, rename_txt.as_ptr());
+    AppendMenuW(menu, MF_STRING, CTX_WALLPAPER as usize, wallpaper_txt.as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    AppendMenuW(menu, MF_STRING, CTX_DELETE as usize, del_txt.as_ptr());
+
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        std::ptr::null(),
+    );
+    DestroyMenu(menu);
+
+    match cmd as u32 {
+        CTX_COPY => copy_image_to_clipboard(hwnd),
+        CTX_OPEN_EDITOR => open_in_editor(hwnd),
+        CTX_SAVE_AS => {
+            let info = VIEWER.with(|v| {
+                let st = v.borrow();
+                let img = st.image.as_ref()?;
+                let path = st.current_path.clone()?;
+                Some((path, img.width as u32, img.height as u32, st.rotation_quarters))
+            });
+            if let Some((path, w, h, rot)) = info {
+                show_save_as_dialog(hwnd, path, w, h, rot);
+            }
+        }
+        CTX_ROTATE_CW => rotate_current_image(1),
+        CTX_ROTATE_CCW => rotate_current_image(3),
+        CTX_ROTATE_180 => rotate_current_image(2),
+        CTX_RENAME => rename_current_image(hwnd),
+        CTX_WALLPAPER => set_as_wallpaper(hwnd),
+        CTX_DELETE => delete_current_image(hwnd),
+        _ => {}
+    }
+}
+
+unsafe fn draw_edge_nav_badge(hdc: HDC, edge: EdgeNav, vw: i32, vh: i32, scale: f32) {
+    if edge == EdgeNav::None {
+        return;
+    }
+    let bw = (38.0 * scale).round() as i32;
+    let bh = (64.0 * scale).round() as i32;
+    let margin = (14.0 * scale).round() as i32;
+    let left = match edge {
+        EdgeNav::Prev => margin,
+        EdgeNav::Next => vw - margin - bw,
+        EdgeNav::None => return,
+    };
+    let top = (vh - bh) / 2;
+    let rc = RECT {
+        left,
+        top,
+        right: left + bw,
+        bottom: top + bh,
+    };
+    let radius = (8.0 * scale).round() as i32;
+    let brush = CreateSolidBrush(rgb(0x26, 0x26, 0x26));
+    let pen = CreatePen(PS_SOLID, 1, rgb(0xFF, 0x91, 0x00));
+    let old_b = SelectObject(hdc, brush);
+    let old_p = SelectObject(hdc, pen);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    SelectObject(hdc, old_b);
+    SelectObject(hdc, old_p);
+    DeleteObject(brush);
+    DeleteObject(pen);
+
+    let font_size = (28.0 * scale).round() as i32;
+    let face = to_wide("Microsoft YaHei UI");
+    let font = CreateFontW(
+        -font_size,
+        0,
+        0,
+        0,
+        FW_NORMAL as i32,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        face.as_ptr(),
+    );
+    let old_f = SelectObject(hdc, font);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    SetTextColor(hdc, rgb(0xFF, 0xAB, 0x40));
+    let mut glyph = to_wide(if edge == EdgeNav::Prev { "‹" } else { "›" });
+    let mut text_rc = RECT {
+        left: rc.left,
+        top: rc.top - (3.0 * scale).round() as i32,
+        right: rc.right,
+        bottom: rc.bottom,
+    };
+    DrawTextW(
+        hdc,
+        glyph.as_mut_ptr(),
+        -1,
+        &mut text_rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    SelectObject(hdc, old_f);
+    DeleteObject(font);
 }
 
 fn ensure_class_registered() {
@@ -615,49 +1164,24 @@ pub fn open_image_dialog(owner: HWND) {
 }
 
 pub fn open_folder_dialog(owner: HWND) {
-    unsafe {
-        let title = to_wide("选择包含图片的目录");
-        let bi = BROWSEINFOW {
-            hwndOwner: owner,
-            pidlRoot: std::ptr::null_mut(),
-            pszDisplayName: std::ptr::null_mut(),
-            lpszTitle: title.as_ptr(),
-            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
-            lpfn: None,
-            lParam: 0,
-            iImage: 0,
-        };
-        let pidl = SHBrowseForFolderW(&bi);
-        if pidl.is_null() {
-            return;
-        }
-        let mut path_buf = vec![0u16; 260];
-        let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
-        CoTaskMemFree(pidl as *const core::ffi::c_void);
-        if ok == 0 {
-            return;
-        }
-        let end = path_buf
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(path_buf.len());
-        let dir = PathBuf::from(String::from_utf16_lossy(&path_buf[..end]));
-        let files = list_images_in_dir(&dir);
-        if let Some(first) = files.into_iter().next() {
-            show_viewer(Some(first));
-        } else {
-            let target = VIEWER.with(|v| {
-                let mut st = v.borrow_mut();
-                st.image = None;
-                st.current_path = None;
-                st.scaled.release();
-                st.error_msg = Some("该目录中没有找到支持的图片".to_string());
-                st.hwnd
-            });
-            sync_viewer_title();
-            if !target.is_null() {
-                InvalidateRect(target, std::ptr::null(), 0);
-            }
+    let Some(dir) = browse_folder(owner, "选择包含图片的目录") else {
+        return;
+    };
+    let files = list_images_in_dir(&dir);
+    if let Some(first) = files.into_iter().next() {
+        show_viewer(Some(first));
+    } else {
+        let target = VIEWER.with(|v| {
+            let mut st = v.borrow_mut();
+            st.image = None;
+            st.current_path = None;
+            st.scaled.release();
+            st.error_msg = Some("该目录中没有找到支持的图片".to_string());
+            st.hwnd
+        });
+        sync_viewer_title();
+        if !target.is_null() {
+            unsafe { InvalidateRect(target, std::ptr::null(), 0) };
         }
     }
 }
@@ -830,6 +1354,10 @@ unsafe fn paint_viewer(hwnd: HWND) {
                     );
                 }
             }
+
+            if !st.dragging && !st.r_dragging && st.hover_edge != EdgeNav::None {
+                draw_edge_nav_badge(back_dc, st.hover_edge, vw, vh, scale);
+            }
         } else {
             let (rc_img, rc_dir) = empty_button_rects(vw, vh, scale);
 
@@ -960,11 +1488,12 @@ unsafe extern "system" fn viewer_wnd_proc(
             };
             ScreenToClient(hwnd, &mut pt);
 
-            let updated = VIEWER.with(|v| {
+            let zoom_result = VIEWER.with(|v| {
                 let mut st = v.borrow_mut();
-                if st.image.is_none() {
-                    return false;
-                }
+                let (img_w, img_h) = match st.image.as_ref() {
+                    Some(img) => (img.width, img.height),
+                    None => return None,
+                };
                 let old_z = st.effective_zoom(vw, vh);
                 let factor = if delta > 0.0 { 1.18 } else { 1.0 / 1.18 };
                 let new_z = (old_z * factor).clamp(0.1, 16.0);
@@ -976,9 +1505,54 @@ unsafe extern "system" fn viewer_wnd_proc(
                 st.pan_y = cy - (cy - st.pan_y) * ratio;
                 st.zoom = new_z;
                 st.fit_mode = false;
-                true
+
+                let draw_w = (img_w as f32 * new_z).round().max(1.0) as i32;
+                let draw_h = (img_h as f32 * new_z).round().max(1.0) as i32;
+                Some((draw_w, draw_h, delta > 0.0))
             });
-            if updated {
+            if let Some((draw_w, draw_h, zooming_in)) = zoom_result {
+                // When zooming in past the current client size, grow the viewer window up to monitor work area
+                if zooming_in && (draw_w > vw || draw_h > vh) {
+                    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi: MONITORINFO = std::mem::zeroed();
+                    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(monitor, &mut mi) != 0 {
+                        let work = mi.rcWork;
+                        let dpi = GetDpiForWindow(hwnd).max(96);
+                        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+                        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                        let mut frame = RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        };
+                        AdjustWindowRectExForDpi(&mut frame, style, 0, ex_style, dpi);
+                        let bw = (frame.right - frame.left).max(0);
+                        let bh = (frame.bottom - frame.top).max(0);
+                        let max_cw = ((work.right - work.left) - bw).max(320);
+                        let max_ch = ((work.bottom - work.top) - bh).max(220);
+
+                        let target_cw = draw_w.max(vw).min(max_cw);
+                        let target_ch = draw_h.max(vh).min(max_ch);
+                        if target_cw > vw || target_ch > vh {
+                            let mut wr = RECT {
+                                left: 0,
+                                top: 0,
+                                right: 0,
+                                bottom: 0,
+                            };
+                            GetWindowRect(hwnd, &mut wr);
+                            let cx = (wr.left + wr.right) / 2;
+                            let cy = (wr.top + wr.bottom) / 2;
+                            let nw = target_cw + bw;
+                            let nh = target_ch + bh;
+                            let nx = (cx - nw / 2).clamp(work.left, (work.right - nw).max(work.left));
+                            let ny = (cy - nh / 2).clamp(work.top, (work.bottom - nh).max(work.top));
+                            SetWindowPos(hwnd, std::ptr::null_mut(), nx, ny, nw, nh, SWP_NOZORDER);
+                        }
+                    }
+                }
                 sync_viewer_title();
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
@@ -1029,6 +1603,19 @@ unsafe extern "system" fn viewer_wnd_proc(
                 return 0;
             }
 
+            let edge = hit_test_edge_nav(x, vw, dpi_scale(hwnd));
+            match edge {
+                EdgeNav::Prev => {
+                    step_sibling_image(-1);
+                    return 0;
+                }
+                EdgeNav::Next => {
+                    step_sibling_image(1);
+                    return 0;
+                }
+                EdgeNav::None => {}
+            }
+
             let mut screen_pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut screen_pt);
             VIEWER.with(|v| {
@@ -1042,6 +1629,49 @@ unsafe extern "system" fn viewer_wnd_proc(
             });
             SetCapture(hwnd);
             SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND));
+            0
+        }
+        WM_RBUTTONDOWN => {
+            let has_image = VIEWER.with(|v| v.borrow().image.is_some());
+            if !has_image {
+                return 0;
+            }
+            let mut screen_pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut screen_pt);
+            let mut wr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            GetWindowRect(hwnd, &mut wr);
+            VIEWER.with(|v| {
+                let mut st = v.borrow_mut();
+                st.r_down = true;
+                st.r_dragging = false;
+                st.r_start_screen = screen_pt;
+                st.r_orig_win = POINT {
+                    x: wr.left,
+                    y: wr.top,
+                };
+            });
+            SetCapture(hwnd);
+            0
+        }
+        WM_RBUTTONUP => {
+            let (was_down, was_dragging) = VIEWER.with(|v| {
+                let mut st = v.borrow_mut();
+                let res = (st.r_down, st.r_dragging);
+                st.r_down = false;
+                st.r_dragging = false;
+                res
+            });
+            if was_down {
+                ReleaseCapture();
+                if !was_dragging && VIEWER.with(|v| v.borrow().image.is_some()) {
+                    show_viewer_context_menu(hwnd);
+                }
+            }
             0
         }
         WM_MOUSEMOVE => {
@@ -1080,6 +1710,36 @@ unsafe extern "system" fn viewer_wnd_proc(
 
             let mut screen_pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut screen_pt);
+
+            // Right-button drag moves the entire viewer window
+            let win_move = VIEWER.with(|v| {
+                let mut st = v.borrow_mut();
+                if st.r_down {
+                    let dx = screen_pt.x - st.r_start_screen.x;
+                    let dy = screen_pt.y - st.r_start_screen.y;
+                    if !st.r_dragging && (dx.abs() >= 4 || dy.abs() >= 4) {
+                        st.r_dragging = true;
+                        st.hover_edge = EdgeNav::None;
+                    }
+                    if st.r_dragging {
+                        return Some((st.r_orig_win.x + dx, st.r_orig_win.y + dy));
+                    }
+                }
+                None
+            });
+            if let Some((nx, ny)) = win_move {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    nx,
+                    ny,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER,
+                );
+                return 0;
+            }
+
             let moved = VIEWER.with(|v| {
                 let mut st = v.borrow_mut();
                 if st.dragging {
@@ -1096,6 +1756,39 @@ unsafe extern "system" fn viewer_wnd_proc(
             if moved {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 UpdateWindow(hwnd);
+                return 0;
+            }
+
+            // Update left/right edge navigation hover hint when idle
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            GetClientRect(hwnd, &mut rc);
+            let vw = (rc.right - rc.left).max(1);
+            let edge = hit_test_edge_nav(x, vw, dpi_scale(hwnd));
+            SetCursor(LoadCursorW(
+                std::ptr::null_mut(),
+                if edge != EdgeNav::None {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                },
+            ));
+            let edge_changed = VIEWER.with(|v| {
+                let mut st = v.borrow_mut();
+                if st.hover_edge != edge {
+                    st.hover_edge = edge;
+                    true
+                } else {
+                    false
+                }
+            });
+            if edge_changed {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
         }
