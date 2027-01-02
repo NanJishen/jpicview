@@ -1,18 +1,19 @@
+use crate::gdi::ui_font;
 use crate::util::{dpi_scale, enable_dark_title_bar, module_handle, rgb, to_wide};
 use std::cell::RefCell;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, GetMonitorInfoW, MonitorFromWindow, SetBkColor,
-    SetTextColor, FW_NORMAL, HBRUSH, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    CreateSolidBrush, DeleteObject, GetMonitorInfoW, MonitorFromWindow, SetBkColor, SetTextColor,
+    FW_NORMAL, HBRUSH, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowTextLengthW, GetWindowTextW, LoadCursorW, RegisterClassW, SendMessageW,
-    SetForegroundWindow, ShowWindow, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
-    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, IDC_ARROW, MSG, SW_SHOW, WM_CLOSE,
+    GetWindowTextLengthW, GetWindowTextW, LoadCursorW, PostQuitMessage, RegisterClassW,
+    SendMessageW, SetForegroundWindow, ShowWindow, TranslateMessage, BS_DEFPUSHBUTTON,
+    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, IDC_ARROW, MSG, SW_SHOW, WM_CLOSE,
     WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT,
-    WNDCLASSW, WS_BORDER, WS_CHILD, WS_CAPTION, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
+    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
     WS_TABSTOP, WS_VISIBLE,
 };
 
@@ -112,23 +113,7 @@ pub fn show_rename_dialog(owner: HWND, current_stem: &str, ext_hint: &str) -> Op
         let win_h = s(170.0);
 
         let font_size = s(14.0);
-        let face = to_wide("Microsoft YaHei UI");
-        let font = CreateFontW(
-            -font_size,
-            0,
-            0,
-            0,
-            FW_NORMAL as i32,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            0,
-            0,
-            face.as_ptr(),
-        );
+        let font = ui_font(font_size, FW_NORMAL);
 
         RENAME.with(|r| *r.borrow_mut() = Some(RenameState::new(font)));
 
@@ -257,14 +242,22 @@ pub fn show_rename_dialog(owner: HWND, current_stem: &str, ext_hint: &str) -> Op
         SetFocus(edit);
 
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            // Handle Enter / Esc inside the EDIT control directly
-            if msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN {
-                if msg.wParam == 0x0D {
-                    SendMessageW(hwnd, WM_USER_SUBMIT, 0, 0);
-                } else if msg.wParam == 0x1B {
-                    DestroyWindow(hwnd);
+        loop {
+            let got = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+            if got <= 0 {
+                if got == 0 {
+                    // Hand WM_QUIT back to the outer loop.
+                    PostQuitMessage(msg.wParam as i32);
                 }
+                break;
+            }
+            // Enter / Esc are shortcuts; every other message (including all other
+            // key presses) must be dispatched normally or the edit box gets no input.
+            let is_keydown = msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+            if is_keydown && msg.wParam == 0x0D {
+                SendMessageW(hwnd, WM_USER_SUBMIT, 0, 0);
+            } else if is_keydown && msg.wParam == 0x1B {
+                DestroyWindow(hwnd);
             } else {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);

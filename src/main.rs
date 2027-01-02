@@ -1,22 +1,36 @@
-#![windows_subsystem = "windows"]
+// The test harness needs a console, so only the real program is a GUI app.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod color;
 mod config;
+mod crop;
+mod decode;
+mod encode;
+mod gdi;
+mod geom;
 mod icon;
+mod loader;
 mod magnifier;
+mod media;
 mod rename;
 mod save_as;
+#[cfg(test)]
+mod testutil;
 mod tray;
 mod util;
 mod viewer;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use tray::{
     add_tray_icon, configure_editor, remove_tray_icon, show_tray_menu, MENU_EXIT, MENU_MAGNIFIER,
     MENU_OPEN, MENU_SET_DEFAULT, MENU_SET_EDITOR, MENU_SHOW, WM_TRAY_ICON,
 };
 use util::{enable_dark_menus, module_handle, to_wide};
 use viewer::{open_image_dialog, set_host_hwnd, show_viewer, WM_VIEWER_QUIT_APP};
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
@@ -26,29 +40,37 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GetMessageW,
-    PostQuitMessage, RegisterClassW, SendMessageW, TranslateMessage, HWND_MESSAGE, MSG,
-    WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_RBUTTONUP, WNDCLASSW,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    FindWindowW, GetMessageW, GetWindowThreadProcessId, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SendMessageW, TranslateMessage, MSG, WM_COMMAND, WM_COPYDATA,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 
 const HOST_CLASS: &str = "jpicview_Host";
 const MUTEX_NAME: &str = "Local\\jpicview_single_instance_mutex";
 const HOTKEY_MAGNIFIER_ID: i32 = 1;
 const COPYDATA_OPEN_PATH: usize = 0x4A50_4943; // "JPIC"
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 fn forward_to_existing_instance(path: Option<&PathBuf>) {
     unsafe {
         let class_name = to_wide(HOST_CLASS);
-        let existing = FindWindowExW(
-            HWND_MESSAGE,
-            std::ptr::null_mut(),
-            class_name.as_ptr(),
-            std::ptr::null(),
-        );
+        // The first instance may still be starting up: give its window a moment.
+        let mut existing = FindWindowW(class_name.as_ptr(), std::ptr::null());
+        for _ in 0..20 {
+            if !existing.is_null() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            existing = FindWindowW(class_name.as_ptr(), std::ptr::null());
+        }
         if existing.is_null() {
             return;
         }
+        // Without this the resident instance may only flash in the taskbar.
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(existing, &mut pid);
+        AllowSetForegroundWindow(pid);
         if let Some(p) = path {
             let wide = to_wide(&p.to_string_lossy());
             let cds = COPYDATASTRUCT {
@@ -136,15 +158,23 @@ unsafe extern "system" fn host_wnd_proc(
             PostQuitMessage(0);
             0
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            // Explorer restarted: the notification area is empty again.
+            if msg == TASKBAR_CREATED.load(Ordering::Relaxed) && msg != 0 {
+                add_tray_icon(hwnd);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 
 fn main() {
+    // Absolute, because a running instance has a different working directory.
     let cli_path: Option<PathBuf> = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
-        .filter(|p| p.exists());
+        .filter(|p| p.exists())
+        .map(|p| std::path::absolute(&p).unwrap_or(p));
 
     unsafe {
         // Enable crisp Per-Monitor V2 DPI scaling and native dark popup menus
@@ -184,7 +214,8 @@ fn main() {
             0,
             0,
             0,
-            HWND_MESSAGE,
+            // Hidden top-level window: message-only windows get no broadcasts.
+            std::ptr::null_mut(),
             std::ptr::null_mut(),
             module_handle(),
             std::ptr::null(),
@@ -193,6 +224,12 @@ fn main() {
             return;
         }
         set_host_hwnd(host_hwnd);
+
+        let taskbar_created = to_wide("TaskbarCreated");
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(taskbar_created.as_ptr()),
+            Ordering::Relaxed,
+        );
 
         // Register system tray icon
         add_tray_icon(host_hwnd);

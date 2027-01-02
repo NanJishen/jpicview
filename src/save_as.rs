@@ -1,24 +1,28 @@
-use crate::util::{browse_folder, dpi_scale, enable_dark_title_bar, module_handle, rgb, to_wide, BackBuffer};
+use crate::decode::{open_for_export, rotate_quarters};
+use crate::encode::{save_image, WEBP_QUALITY};
+use crate::gdi::{button_colors, draw_text, round_rect};
+use crate::util::error_box;
+use crate::util::{
+    browse_folder, dpi_scale, enable_dark_title_bar, module_handle, rgb, to_wide, BackBuffer,
+};
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat, RgbImage};
+use image::ImageFormat;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
-    EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, RoundRect,
-    SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
+    BeginPaint, BitBlt, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetMonitorInfoW,
+    InvalidateRect, MonitorFromWindow, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
     DT_VCENTER, FW_NORMAL, FW_SEMIBOLD, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
-    PS_SOLID, SRCCOPY, TRANSPARENT,
+    SRCCOPY,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, LoadCursorW, MessageBoxW, RegisterClassW, SetCursor, SetForegroundWindow,
-    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDC_HAND, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MSG, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW, WS_CAPTION, WS_EX_DLGMODALFRAME,
-    WS_POPUP, WS_SYSMENU,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDC_HAND, MSG, SW_SHOW, WM_CLOSE,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW,
+    WS_CAPTION, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
 };
 
 const SAVE_AS_CLASS: &str = "jpicview_SaveAs";
@@ -145,6 +149,7 @@ struct SaveAsState {
     src_w: u32,
     src_h: u32,
     rotation_quarters: u8,
+    animated: bool,
     path_mode: PathMode,
     custom_dir: Option<PathBuf>,
     format: SaveFormat,
@@ -154,7 +159,13 @@ struct SaveAsState {
 }
 
 impl SaveAsState {
-    fn new(src_path: PathBuf, src_w: u32, src_h: u32, rotation_quarters: u8) -> Self {
+    fn new(
+        src_path: PathBuf,
+        src_w: u32,
+        src_h: u32,
+        rotation_quarters: u8,
+        animated: bool,
+    ) -> Self {
         Self {
             hwnd: std::ptr::null_mut(),
             done: false,
@@ -162,6 +173,7 @@ impl SaveAsState {
             src_w,
             src_h,
             rotation_quarters,
+            animated,
             path_mode: PathMode::SourceDir,
             custom_dir: None,
             format: SaveFormat::Png,
@@ -318,106 +330,21 @@ unsafe fn draw_chip(
     scale: f32,
 ) {
     let radius = (6.0 * scale).round() as i32;
-    let (fill, border, text_color) = if primary {
-        if hovered {
-            (rgb(0xFF, 0xA3, 0x26), rgb(0xFF, 0xA3, 0x26), rgb(0x14, 0x14, 0x14))
-        } else {
-            (rgb(0xFF, 0x91, 0x00), rgb(0xFF, 0x91, 0x00), rgb(0x14, 0x14, 0x14))
-        }
-    } else if selected {
-        (rgb(0x36, 0x28, 0x17), rgb(0xFF, 0x91, 0x00), rgb(0xFF, 0xAB, 0x40))
-    } else if hovered {
-        (rgb(0x2E, 0x2E, 0x2E), rgb(0x5E, 0x5E, 0x5E), rgb(0xF0, 0xF0, 0xF0))
+    let (fill, border, text_color) = button_colors(primary, selected, hovered);
+    round_rect(hdc, rc, fill, border, radius);
+    let weight = if selected || primary {
+        FW_SEMIBOLD
     } else {
-        (rgb(0x24, 0x24, 0x24), rgb(0x3A, 0x3A, 0x3A), rgb(0xD8, 0xD8, 0xD8))
+        FW_NORMAL
     };
-
-    let brush = CreateSolidBrush(fill);
-    let pen = CreatePen(PS_SOLID, 1, border);
-    let old_b = SelectObject(hdc, brush);
-    let old_p = SelectObject(hdc, pen);
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
-    SelectObject(hdc, old_b);
-    SelectObject(hdc, old_p);
-    DeleteObject(brush);
-    DeleteObject(pen);
-
-    let font_size = (13.0 * scale).round() as i32;
-    let face = to_wide("Microsoft YaHei UI");
-    let font = CreateFontW(
-        -font_size,
-        0,
-        0,
-        0,
-        if selected || primary {
-            FW_SEMIBOLD as i32
-        } else {
-            FW_NORMAL as i32
-        },
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        0,
-        0,
-        face.as_ptr(),
-    );
-    let old_font = SelectObject(hdc, font);
-    SetBkMode(hdc, TRANSPARENT as i32);
-    SetTextColor(hdc, text_color);
-    let mut wide = to_wide(text);
-    let mut text_rc = rc;
-    DrawTextW(
-        hdc,
-        wide.as_mut_ptr(),
-        -1,
-        &mut text_rc,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-    );
-    SelectObject(hdc, old_font);
-    DeleteObject(font);
+    let px = (13.0 * scale).round() as i32;
+    let flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+    draw_text(hdc, text, rc, text_color, px, weight, flags);
 }
 
-unsafe fn draw_label(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, text: &str, color: u32, size: f32, scale: f32) {
-    let font_size = (size * scale).round() as i32;
-    let face = to_wide("Microsoft YaHei UI");
-    let font = CreateFontW(
-        -font_size,
-        0,
-        0,
-        0,
-        FW_NORMAL as i32,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        0,
-        0,
-        face.as_ptr(),
-    );
-    let old_font = SelectObject(hdc, font);
-    SetBkMode(hdc, TRANSPARENT as i32);
-    SetTextColor(hdc, color);
-    let mut wide = to_wide(text);
-    let mut rc = RECT {
-        left,
-        top,
-        right,
-        bottom,
-    };
-    DrawTextW(
-        hdc,
-        wide.as_mut_ptr(),
-        -1,
-        &mut rc,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-    );
-    SelectObject(hdc, old_font);
-    DeleteObject(font);
+unsafe fn draw_label(hdc: HDC, rc: RECT, text: &str, color: u32, px: i32) {
+    let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+    draw_text(hdc, text, rc, color, px, FW_NORMAL, flags);
 }
 
 fn perform_save(
@@ -427,59 +354,22 @@ fn perform_save(
     fmt: SaveFormat,
     size_opt: SizeOption,
 ) -> Result<(u32, u32), String> {
-    let mut img = image::open(src_path).map_err(|e| format!("读取原图失败: {e}"))?;
-    img = match rotation_quarters % 4 {
-        1 => img.rotate90(),
-        2 => img.rotate180(),
-        3 => img.rotate270(),
-        _ => img,
-    };
+    let mut img = open_for_export(src_path).map_err(|e| format!("读取原图失败: {e}"))?;
+    img = rotate_quarters(img, rotation_quarters);
 
     let (tw, th) = size_opt.target_dims(img.width(), img.height(), fmt);
     if tw != img.width() || th != img.height() {
         img = img.resize_exact(tw, th, FilterType::Lanczos3);
     }
 
-    match fmt {
-        SaveFormat::Png => {
-            img.save_with_format(out_path, ImageFormat::Png)
-                .map_err(|e| format!("保存 PNG 失败: {e}"))?;
-        }
-        SaveFormat::Jpg => {
-            let rgb_img: RgbImage = flatten_to_rgb(&img);
-            DynamicImage::ImageRgb8(rgb_img)
-                .save_with_format(out_path, ImageFormat::Jpeg)
-                .map_err(|e| format!("保存 JPG 失败: {e}"))?;
-        }
-        SaveFormat::WebP => {
-            img.save_with_format(out_path, ImageFormat::WebP)
-                .map_err(|e| format!("保存 WebP 失败: {e}"))?;
-        }
-        SaveFormat::Ico => {
-            img.save_with_format(out_path, ImageFormat::Ico)
-                .map_err(|e| format!("保存 ICO 失败: {e}"))?;
-        }
-    }
+    let format = match fmt {
+        SaveFormat::Png => ImageFormat::Png,
+        SaveFormat::Jpg => ImageFormat::Jpeg,
+        SaveFormat::WebP => ImageFormat::WebP,
+        SaveFormat::Ico => ImageFormat::Ico,
+    };
+    save_image(&img, out_path, format).map_err(|e| format!("保存 {} 失败: {e}", fmt.label()))?;
     Ok((tw, th))
-}
-
-fn flatten_to_rgb(img: &DynamicImage) -> RgbImage {
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let mut out = RgbImage::new(w, h);
-    for (x, y, px) in rgba.enumerate_pixels() {
-        let a = px[3] as u32;
-        if a == 255 {
-            out.put_pixel(x, y, image::Rgb([px[0], px[1], px[2]]));
-        } else {
-            let inv = 255 - a;
-            let r = (px[0] as u32 * a + 255 * inv) / 255;
-            let g = (px[1] as u32 * a + 255 * inv) / 255;
-            let b = (px[2] as u32 * a + 255 * inv) / 255;
-            out.put_pixel(x, y, image::Rgb([r as u8, g as u8, b as u8]));
-        }
-    }
-    out
 }
 
 fn ensure_class_registered() {
@@ -509,6 +399,7 @@ pub fn show_save_as_dialog(
     src_w: u32,
     src_h: u32,
     rotation_quarters: u8,
+    animated: bool,
 ) {
     ensure_class_registered();
 
@@ -518,6 +409,7 @@ pub fn show_save_as_dialog(
             src_w,
             src_h,
             rotation_quarters,
+            animated,
         ));
     });
 
@@ -574,7 +466,15 @@ pub fn show_save_as_dialog(
 
         // Local modal message loop
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+        loop {
+            let got = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+            if got <= 0 {
+                if got == 0 {
+                    // Hand WM_QUIT back to the outer loop.
+                    PostQuitMessage(msg.wParam as i32);
+                }
+                break;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             let done = SAVE_AS.with(|s| s.borrow().as_ref().map(|st| st.done).unwrap_or(true));
@@ -619,16 +519,25 @@ unsafe fn paint_save_as(hwnd: HWND) {
         FillRect(back, &rc, bg);
         DeleteObject(bg);
 
+        // A full-width text line between the two paddings.
+        let row = |top: f32, bottom: f32| RECT {
+            left: pad,
+            top: s(top),
+            right: vw - pad,
+            bottom: s(bottom),
+        };
+        let px = |size: f32| (size * scale).round() as i32;
+
         let heading = rgb(0xA8, 0xA8, 0xA8);
         let dim = rgb(0x7A, 0x7A, 0x7A);
         let accent = rgb(0xFF, 0xAB, 0x40);
 
-        draw_label(back, pad, s(16.0), vw - pad, s(38.0), "保存路径", heading, 13.0, scale);
+        draw_label(back, row(16.0, 38.0), "保存路径", heading, px(13.0));
         let dir_str = st.effective_dir().to_string_lossy().into_owned();
-        draw_label(back, pad, s(82.0), vw - pad, s(106.0), &dir_str, dim, 12.0, scale);
+        draw_label(back, row(82.0, 106.0), &dir_str, dim, px(12.0));
 
-        draw_label(back, pad, s(116.0), vw - pad, s(138.0), "格式", heading, 13.0, scale);
-        draw_label(back, pad, s(186.0), vw - pad, s(208.0), "尺寸", heading, 13.0, scale);
+        draw_label(back, row(116.0, 138.0), "格式", heading, px(13.0));
+        draw_label(back, row(186.0, 208.0), "尺寸", heading, px(13.0));
 
         let (tw, th) = st.size_opt.target_dims(st.src_w, st.src_h, st.format);
         let out_name = st
@@ -637,7 +546,17 @@ unsafe fn paint_save_as(hwnd: HWND) {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let preview = format!("输出: {tw}×{th}  →  {out_name}");
-        draw_label(back, pad, s(298.0), vw - pad, s(324.0), &preview, accent, 12.5, scale);
+        draw_label(back, row(292.0, 314.0), &preview, accent, px(12.5));
+
+        let mut notes = Vec::new();
+        if st.animated {
+            notes.push("动图仅保存第一帧".to_string());
+        }
+        if st.format == SaveFormat::WebP {
+            notes.push(format!("WebP 有损压缩，质量 {WEBP_QUALITY}（推荐）"));
+        }
+        let note = notes.join("；");
+        draw_label(back, row(316.0, 338.0), &note, dim, px(12.0));
 
         for (item, r) in layout_items(scale, vw) {
             let hovered = st.hover == Some(item);
@@ -795,24 +714,11 @@ unsafe extern "system" fn save_as_wnd_proc(
                     });
                     if let Some((src, out, rot, fmt, sz)) = job {
                         match perform_save(&src, &out, rot, fmt, sz) {
-                            Ok((tw, th)) => {
-                                let msg = to_wide(&format!(
-                                    "已保存: {}\n尺寸: {tw}×{th}",
-                                    out.to_string_lossy()
-                                ));
-                                let title = to_wide("另存为");
-                                MessageBoxW(
-                                    hwnd,
-                                    msg.as_ptr(),
-                                    title.as_ptr(),
-                                    MB_OK | MB_ICONINFORMATION,
-                                );
+                            Ok(_) => {
                                 DestroyWindow(hwnd);
                             }
                             Err(e) => {
-                                let msg = to_wide(&e);
-                                let title = to_wide("保存失败");
-                                MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+                                error_box(hwnd, "保存失败", &e);
                             }
                         }
                     }
@@ -844,5 +750,31 @@ unsafe extern "system" fn save_as_wnd_proc(
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentage_and_long_edge_sizes() {
+        let png = SaveFormat::Png;
+        assert_eq!(SizeOption::Pct(50).target_dims(801, 601, png), (401, 301));
+        assert_eq!(
+            SizeOption::MaxEdge(1920).target_dims(4000, 3000, png),
+            (1920, 1440)
+        );
+        assert_eq!(
+            SizeOption::MaxEdge(1920).target_dims(800, 600, png),
+            (800, 600)
+        );
+        assert_eq!(SizeOption::Pct(25).target_dims(1, 1, png), (1, 1));
+    }
+
+    #[test]
+    fn icons_are_capped_at_256() {
+        let ico = SaveFormat::Ico;
+        assert_eq!(SizeOption::Pct(100).target_dims(1024, 512, ico), (256, 128));
     }
 }

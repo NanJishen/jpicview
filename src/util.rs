@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Foundation::{COLORREF, HWND};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
@@ -8,8 +9,10 @@ use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::{
-    SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
-    BROWSEINFOW,
+    SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, MessageBoxW, MB_ICONERROR, MB_OK,
 };
 
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
@@ -185,5 +188,37 @@ impl BackBuffer {
 impl Drop for BackBuffer {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// Width and height of the client area, never below 1.
+pub fn client_size(hwnd: HWND) -> (i32, i32) {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { GetClientRect(hwnd, &mut rc) };
+    ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1))
+}
+
+/// The signed client coordinates packed into a mouse message.
+pub fn point_of(lparam: isize) -> (i32, i32) {
+    let x = lparam as u16 as i16;
+    let y = (lparam >> 16) as u16 as i16;
+    (i32::from(x), i32::from(y))
+}
+
+pub fn error_box(owner: HWND, title: &str, message: &str) {
+    let title = to_wide(title);
+    let message = to_wide(message);
+    unsafe {
+        MessageBoxW(
+            owner,
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }

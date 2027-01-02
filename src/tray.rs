@@ -89,7 +89,12 @@ pub fn show_tray_menu(hwnd: HWND) {
                 set_editor_txt.as_ptr(),
             );
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            AppendMenuW(menu, MF_POPUP, settings_menu as usize, settings_txt.as_ptr());
+            AppendMenuW(
+                menu,
+                MF_POPUP,
+                settings_menu as usize,
+                settings_txt.as_ptr(),
+            );
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, MENU_EXIT, exit_txt.as_ptr());
@@ -116,7 +121,12 @@ pub fn configure_editor(hwnd: HWND) {
         let msg = to_wide(&format!("已设置默认编辑器:\n{}", path.to_string_lossy()));
         let title = to_wide("编辑器设置");
         unsafe {
-            MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(
+                hwnd,
+                msg.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
         }
     }
 }
@@ -142,22 +152,27 @@ pub fn set_default_image_viewer(hwnd: HWND) {
         ok &= set_reg_sz(cmd_key, None, &format!("\"{exe}\" \"%1\""));
 
         ok &= set_reg_sz(cap_key, Some("ApplicationName"), "极限看图");
-        ok &= set_reg_sz(
-            cap_key,
-            Some("ApplicationDescription"),
-            "JPicView",
-        );
+        ok &= set_reg_sz(cap_key, Some("ApplicationDescription"), "JPicView");
 
         for ext in IMAGE_EXTS {
             ok &= set_reg_sz(assoc_key, Some(ext), prog_id);
         }
 
-        ok &= set_reg_sz(r"Software\RegisteredApplications", Some("极限看图"), cap_key);
+        ok &= set_reg_sz(
+            r"Software\RegisteredApplications",
+            Some("极限看图"),
+            cap_key,
+        );
 
         if !ok {
             let msg = to_wide("注册应用信息失败，请重试。");
             let title = to_wide("极限看图");
-            MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(
+                hwnd,
+                msg.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
             return;
         }
 
@@ -174,7 +189,12 @@ pub fn set_default_image_viewer(hwnd: HWND) {
         if (res as isize) <= 32 {
             let msg = to_wide("已在当前用户注册「极限看图」。请在系统设置 → 默认应用中将图片格式关联到「极限看图」。");
             let title = to_wide("极限看图");
-            MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(
+                hwnd,
+                msg.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
         }
     }
 }

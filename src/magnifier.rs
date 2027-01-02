@@ -1,12 +1,13 @@
+use crate::gdi::ui_font;
 use crate::util::{module_handle, rgb, to_wide, BackBuffer};
 use std::cell::RefCell;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
-    EndPaint, FillRect, GetDC, GetStockObject, InvalidateRect, LineTo, MoveToEx, Rectangle,
-    ReleaseDC, RoundRect, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt,
-    COLORONCOLOR, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FW_SEMIBOLD, HBRUSH, HFONT, HPEN,
-    NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GetDC, GetStockObject, InvalidateRect, LineTo, MoveToEx, Rectangle, ReleaseDC, RoundRect,
+    SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, COLORONCOLOR, DT_CENTER,
+    DT_SINGLELINE, DT_VCENTER, FW_SEMIBOLD, HBRUSH, HFONT, HPEN, NULL_BRUSH, PAINTSTRUCT, PS_SOLID,
+    SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -61,23 +62,7 @@ impl MagResources {
         self.orange_pen = CreatePen(PS_SOLID, 1, rgb(0xFF, 0x91, 0x00));
         self.pill_h = (height as f32 * 0.105).round().max(24.0) as i32;
         let font_h = (self.pill_h as f32 * 0.56).round().max(11.0) as i32;
-        let face = to_wide("Microsoft YaHei UI");
-        self.pill_font = CreateFontW(
-            -font_h,
-            0,
-            0,
-            0,
-            FW_SEMIBOLD as i32,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            0,
-            0,
-            face.as_ptr(),
-        );
+        self.pill_font = ui_font(font_h, FW_SEMIBOLD);
     }
 
     fn release(&mut self) {

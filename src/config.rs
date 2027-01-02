@@ -72,7 +72,7 @@ pub unsafe fn get_reg_sz(subkey: &str, name: &str) -> Option<String> {
         RegCloseKey(hkey);
         return None;
     }
-    let mut buf = vec![0u16; (buf_bytes as usize + 1) / 2];
+    let mut buf = vec![0u16; (buf_bytes as usize).div_ceil(2)];
     let ok = RegQueryValueExW(
         hkey,
         name_w.as_ptr(),
@@ -117,7 +117,8 @@ pub fn pick_editor_dialog(owner: HWND) -> Option<PathBuf> {
         ofn.lpstrFile = file_buf.as_mut_ptr();
         ofn.nMaxFile = file_buf.len() as u32;
         ofn.lpstrTitle = title.as_ptr();
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NODEREFERENCELINKS;
+        ofn.Flags =
+            OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NODEREFERENCELINKS;
 
         if GetOpenFileNameW(&mut ofn) != 0 {
             let end = file_buf
